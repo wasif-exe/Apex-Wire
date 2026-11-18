@@ -1,4 +1,9 @@
-/target
-/profile.json
-/rename_to_aw.sh
-*.o
+target/
+**/*.rs.bk
+Cargo.lock
+data/
+Apex-Wire/
+profile.json
+*.bin
+*.pcap
+*.gz
