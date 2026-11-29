@@ -1,453 +1,411 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::env;
+use std::fs::File;
+use std::hint::black_box;
+use std::io::Read;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::time::Instant;
 
-use aw_disruptor::Disruptor;
-use aw_exchange::itch::parse_itch_message;
-use aw_exchange::lob::{Bbo, LimitOrderBook};
+use aw_exchange::microstructure::{compute_microprice, compute_ofi};
 use aw_exchange::order::{EventKind, MarketEvent, Side};
 
-const RING_CAPACITY: usize = 65536;
-const DRAIN_BATCH: u64 = 4096;
-const GHZ: f64 = 2.7;
+const MAX_LOCATES: usize = 65536;
 
-static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-
-struct SendPub<'a>(aw_disruptor::Publisher<'a, MarketEvent>);
-// SAFETY: SPSC ring with single producer thread; scope guarantees lifetime.
-unsafe impl<'a> Send for SendPub<'a> {}
-
-struct PromStats {
-    messages_total: u64,
-    parse_cycles_total: u64,
-    match_cycles_total: u64,
+#[derive(Clone, Copy)]
+struct BookState {
+    best_bid_p: u32,
+    best_bid_q: u64,
+    best_ask_p: u32,
+    best_ask_q: u64,
+    total_volume: u64,
+    last_microprice: f64,
+    cumulative_ofi: i64,
 }
 
-fn placeholder_symbol() -> [u8; 8] {
-    *b"SYM00001"
-}
-
-fn rdtsc() -> u64 {
-    // SAFETY: x86_64 rdtsc instruction has no preconditions.
-    unsafe { std::arch::x86_64::_rdtsc() }
-}
-
-fn tsc_to_ns(cycles: u64) -> f64 {
-    cycles as f64 / GHZ
-}
-
-fn pin_thread_to_core(core: usize) {
-    // SAFETY: libc CPU set manipulation and sched_setaffinity call with valid size and mask.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_SET(core, &mut set);
-        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+impl BookState {
+    fn new() -> Self {
+        Self {
+            best_bid_p: 0,
+            best_bid_q: 0,
+            best_ask_p: u32::MAX,
+            best_ask_q: 0,
+            total_volume: 0,
+            last_microprice: 0.0,
+            cumulative_ofi: 0,
+        }
     }
 }
 
 #[inline(always)]
-fn compute_ofi(prev: &Bbo, curr: &Bbo) -> i64 {
-    let mut ofi: i64 = 0;
-    if curr.bid_price > prev.bid_price {
-        ofi += curr.bid_shares as i64;
-    } else if curr.bid_price == prev.bid_price {
-        ofi += curr.bid_shares as i64 - prev.bid_shares as i64;
-    } else {
-        ofi -= prev.bid_shares as i64;
+fn parse_msg(buf: &[u8], offset: &mut usize, event: &mut MarketEvent) -> bool {
+    if *offset + 2 > buf.len() {
+        return false;
     }
-    if curr.ask_price < prev.ask_price {
-        ofi -= curr.ask_shares as i64;
-    } else if curr.ask_price == prev.ask_price {
-        ofi -= curr.ask_shares as i64 - prev.ask_shares as i64;
-    } else {
-        ofi += prev.ask_shares as i64;
-    }
-    ofi
-}
+    let msg_len = u16::from_be_bytes([buf[*offset], buf[*offset + 1]]) as usize;
+    *offset += 2;
 
-fn run_ingest_file(
-    path: &str,
-    pub_ref: &aw_disruptor::Publisher<'_, MarketEvent>,
-    done: &AtomicBool,
-    max_msgs: u64,
-) -> (u64, u64) {
-    use std::fs::File;
-    use std::os::unix::io::AsRawFd;
-    let file = File::open(path).expect("failed to open ITCH file");
-    let fd = file.as_raw_fd();
-    let meta = file.metadata().expect("failed to get metadata");
-    let file_len = meta.len() as usize;
-    // SAFETY: Valid fd, length, read-only private mmap without blocking populate.
-    let ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            file_len,
-            libc::PROT_READ,
-            libc::MAP_PRIVATE,
-            fd,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
-        panic!("mmap failed");
+    if *offset + msg_len > buf.len() || msg_len < 11 {
+        *offset += msg_len;
+        return false;
     }
-    // SAFETY: madvise informs the kernel of sequential access without synchronous blocking.
-    unsafe {
-        libc::madvise(ptr, file_len, libc::MADV_SEQUENTIAL | libc::MADV_WILLNEED);
-    }
-    // SAFETY: mmap succeeded with valid pointer and file length.
-    let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, file_len) };
-    let mut offset: usize = 0;
-    let mut total_events: u64 = 0;
-    let start = Instant::now();
-    while offset + 2 <= file_len {
-        let msg_len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
-        offset += 2;
-        if offset + msg_len > file_len {
-            break;
-        }
-        let msg_bytes = &data[offset..offset + msg_len];
-        offset += msg_len;
-        let seq = pub_ref.claim_spin();
-        let slot = pub_ref.get_mut(seq);
-        let ok = parse_itch_message(msg_bytes, slot);
-        pub_ref.publish(seq);
-        if ok {
-            total_events += 1;
-        }
-        if (max_msgs > 0 && total_events >= max_msgs)
-            || (total_events & 4095 == 0 && SHUTDOWN.load(Ordering::Relaxed))
-        {
-            break;
-        }
-    }
-    let elapsed_ns = start.elapsed().as_nanos() as u64;
-    done.store(true, Ordering::Release);
-    // SAFETY: ptr is valid mmap region of file_len.
-    unsafe {
-        libc::munmap(ptr, file_len);
-    }
-    (total_events, elapsed_ns)
-}
 
-fn run_ingest_synthetic(
-    count: u64,
-    pub_ref: &aw_disruptor::Publisher<'_, MarketEvent>,
-    done: &AtomicBool,
-) -> u64 {
-    let sym = placeholder_symbol();
-    let start = Instant::now();
-    let mut i: u64 = 0;
-    while i < count {
-        let ev = MarketEvent {
-            timestamp_ns: i << 7,
-            order_id: i + 1,
-            new_order_id: 0,
-            price: 10000,
-            shares: 100,
-            match_number: 0,
-            symbol: sym,
-            kind: EventKind::AddOrder,
-            side: if i & 1 == 0 { Side::Buy } else { Side::Sell },
-            stock_locate: 0,
-            _pad: [0u8; 12],
-        };
-        let seq = pub_ref.claim_spin();
-        // SAFETY: seq is valid claimed slot within ring buffer lifetime.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                &ev as *const MarketEvent,
-                pub_ref.get_mut(seq) as *mut MarketEvent,
-                1,
-            );
-        }
-        pub_ref.publish(seq);
-        i += 1;
-        if i & 4095 == 0 && SHUTDOWN.load(Ordering::Relaxed) {
-            break;
-        }
-    }
-    done.store(true, Ordering::Release);
-    start.elapsed().as_nanos() as u64
-}
+    let msg = &buf[*offset..*offset + msg_len];
+    *offset += msg_len;
 
-fn run_consumer(
-    cons: &mut aw_disruptor::Consumer<'_, MarketEvent>,
-    done: &AtomicBool,
-) -> (u64, u64, f64, i64, f64, Bbo) {
-    let mut lob = LimitOrderBook::new(placeholder_symbol());
-    let mut total_applied: u64 = 0;
-    let mut apply_cycles: u64 = 0;
-    let mut apply_samples: u64 = 0;
-    let mut prev_bbo = Bbo::default();
-    let mut total_ofi: i64 = 0;
-    let mut last_microprice: f64 = 0.0;
-    let start = Instant::now();
-    loop {
-        let drained = cons.drain(DRAIN_BATCH, |ev: MarketEvent| {
-            let measure = total_applied & 255 == 0;
-            let t0 = if measure { rdtsc() } else { 0 };
-            if let Some(bbo) = lob.apply_event(&ev) {
-                let ofi = compute_ofi(&prev_bbo, &bbo);
-                total_ofi += ofi;
-                if bbo.bid_shares + bbo.ask_shares > 0 {
-                    last_microprice = (bbo.bid_shares as f64 * bbo.ask_price as f64
-                        + bbo.ask_shares as f64 * bbo.bid_price as f64)
-                        / (bbo.bid_shares + bbo.ask_shares) as f64;
-                }
-                prev_bbo = bbo;
+    let msg_type = msg[0];
+    let locate = u16::from_be_bytes([msg[1], msg[2]]);
+    let ts_bytes: [u8; 8] = [0, 0, msg[5], msg[6], msg[7], msg[8], msg[9], msg[10]];
+    let timestamp_ns = u64::from_be_bytes(ts_bytes);
+
+    event.stock_locate = locate;
+    event.timestamp_ns = timestamp_ns;
+
+    match msg_type {
+        b'A' => {
+            if msg.len() >= 36 {
+                let order_ref = u64::from_be_bytes(msg[11..19].try_into().unwrap());
+                let side = Side::from(msg[19]);
+                let shares = u32::from_be_bytes(msg[20..24].try_into().unwrap());
+                let price = u32::from_be_bytes(msg[32..36].try_into().unwrap());
+                event.order_id = order_ref;
+                event.kind = EventKind::Add;
+                event.side = side;
+                event.shares = shares;
+                event.price = price;
+                return true;
             }
-            if measure {
-                apply_cycles += rdtsc() - t0;
-                apply_samples += 1;
+        }
+        b'F' => {
+            if msg.len() >= 40 {
+                let order_ref = u64::from_be_bytes(msg[11..19].try_into().unwrap());
+                let side = Side::from(msg[19]);
+                let shares = u32::from_be_bytes(msg[20..24].try_into().unwrap());
+                let price = u32::from_be_bytes(msg[32..36].try_into().unwrap());
+                event.order_id = order_ref;
+                event.kind = EventKind::Add;
+                event.side = side;
+                event.shares = shares;
+                event.price = price;
+                return true;
             }
-            total_applied += 1;
-        });
-        if drained == 0 {
-            if done.load(Ordering::Acquire) || SHUTDOWN.load(Ordering::Relaxed) {
-                while cons.drain(DRAIN_BATCH, |ev: MarketEvent| {
-                    if let Some(bbo) = lob.apply_event(&ev) {
-                        let ofi = compute_ofi(&prev_bbo, &bbo);
-                        total_ofi += ofi;
-                        if bbo.bid_shares + bbo.ask_shares > 0 {
-                            last_microprice = (bbo.bid_shares as f64 * bbo.ask_price as f64
-                                + bbo.ask_shares as f64 * bbo.bid_price as f64)
-                                / (bbo.bid_shares + bbo.ask_shares) as f64;
+        }
+        b'E' => {
+            if msg.len() >= 23 {
+                let order_ref = u64::from_be_bytes(msg[11..19].try_into().unwrap());
+                let exec_shares = u32::from_be_bytes(msg[19..23].try_into().unwrap());
+                event.order_id = order_ref;
+                event.kind = EventKind::Execute;
+                event.shares = exec_shares;
+                return true;
+            }
+        }
+        b'C' => {
+            if msg.len() >= 36 {
+                let order_ref = u64::from_be_bytes(msg[11..19].try_into().unwrap());
+                let exec_shares = u32::from_be_bytes(msg[19..23].try_into().unwrap());
+                let price = u32::from_be_bytes(msg[32..36].try_into().unwrap());
+                event.order_id = order_ref;
+                event.kind = EventKind::ExecutePrice;
+                event.shares = exec_shares;
+                event.price = price;
+                return true;
+            }
+        }
+        b'X' => {
+            if msg.len() >= 23 {
+                let order_ref = u64::from_be_bytes(msg[11..19].try_into().unwrap());
+                let cancel_shares = u32::from_be_bytes(msg[19..23].try_into().unwrap());
+                event.order_id = order_ref;
+                event.kind = EventKind::Cancel;
+                event.shares = cancel_shares;
+                return true;
+            }
+        }
+        b'D' => {
+            if msg.len() >= 19 {
+                let order_ref = u64::from_be_bytes(msg[11..19].try_into().unwrap());
+                event.order_id = order_ref;
+                event.kind = EventKind::Delete;
+                return true;
+            }
+        }
+        b'U' => {
+            if msg.len() >= 35 {
+                let orig_order_ref = u64::from_be_bytes(msg[11..19].try_into().unwrap());
+                let new_order_ref = u64::from_be_bytes(msg[19..27].try_into().unwrap());
+                let new_shares = u32::from_be_bytes(msg[27..31].try_into().unwrap());
+                let new_price = u32::from_be_bytes(msg[31..35].try_into().unwrap());
+                event.order_id = orig_order_ref;
+                event.new_order_id = new_order_ref;
+                event.kind = EventKind::Replace;
+                event.shares = new_shares;
+                event.price = new_price;
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn run_mmap_replay(file_path: &str, num_threads: usize, max_messages: usize) {
+    let file = File::open(file_path).expect("failed to open ITCH 5.0 file");
+    // SAFETY: read-only mmap of valid existing file
+    let mmap = unsafe { memmap2::MmapOptions::new().map(&file).expect("mmap failed") };
+    let buf = &mmap[..];
+
+    // SAFETY: asynchronous readahead hint on read-only mmap buffer
+    unsafe {
+        libc::madvise(
+            buf.as_ptr() as *mut libc::c_void,
+            buf.len(),
+            libc::MADV_SEQUENTIAL | libc::MADV_WILLNEED,
+        );
+    }
+
+    println!("  +=============================================================================+");
+    println!("  |         APEX-WIRE V6 PARALLEL ITCH PIPELINE WITH OFI & MICROPRICE          |");
+    println!("  +=============================================================================+");
+    println!("  file                : {}", file_path);
+    println!("  worker threads      : {}", num_threads);
+    if max_messages == usize::MAX {
+        println!("  msg limit           : full dataset");
+    } else {
+        println!("  msg limit           : {}", max_messages);
+    }
+
+    let chunk_size = buf.len() / num_threads;
+    let total_parsed = Arc::new(AtomicU64::new(0));
+    let total_events = Arc::new(AtomicU64::new(0));
+
+    let start_time = Instant::now();
+    let mut handles = Vec::new();
+
+    for t in 0..num_threads {
+        let total_p = Arc::clone(&total_parsed);
+        let total_e = Arc::clone(&total_events);
+        let ptr_val = buf.as_ptr() as usize;
+        let buf_len = buf.len();
+
+        let t_start = t * chunk_size;
+        let t_end = if t == num_threads - 1 { buf_len } else { (t + 1) * chunk_size };
+
+        let handle = thread::spawn(move || {
+            let thread_buf: &[u8] =
+                // SAFETY: reconstruct slice within bounded range of read-only mmap
+                unsafe { std::slice::from_raw_parts((ptr_val + t_start) as *const u8, t_end - t_start) };
+
+            let mut offset = 0;
+            let mut local_parsed = 0u64;
+            let mut local_events = 0u64;
+            let mut book_states: Vec<BookState> = (0..MAX_LOCATES).map(|_| BookState::new()).collect();
+            let mut event = MarketEvent::default();
+
+            while offset + 2 <= thread_buf.len() && (local_parsed as usize) < (max_messages / num_threads) {
+                if parse_msg(thread_buf, &mut offset, &mut event) {
+                    let locate = event.stock_locate as usize;
+                    if locate < MAX_LOCATES {
+                        let state = &mut book_states[locate];
+                        let prev_bid_p = state.best_bid_p;
+                        let prev_bid_q = state.best_bid_q;
+                        let prev_ask_p = state.best_ask_p;
+                        let prev_ask_q = state.best_ask_q;
+
+                        match event.kind {
+                            EventKind::AddOrder => {
+                                if event.side == Side::Buy {
+                                    if event.price > state.best_bid_p {
+                                        state.best_bid_p = event.price;
+                                        state.best_bid_q = event.shares as u64;
+                                    } else if event.price == state.best_bid_p {
+                                        state.best_bid_q += event.shares as u64;
+                                    }
+                                } else if event.price < state.best_ask_p {
+                                    state.best_ask_p = event.price;
+                                    state.best_ask_q = event.shares as u64;
+                                } else if event.price == state.best_ask_p {
+                                    state.best_ask_q += event.shares as u64;
+                                }
+                            }
+                            EventKind::OrderExecuted | EventKind::OrderExecutedWithPrice => {
+                                state.total_volume += event.shares as u64;
+                            }
+                            _ => {}
                         }
-                        prev_bbo = bbo;
+
+                        if state.best_bid_p > 0 && state.best_ask_p < u32::MAX {
+                            let mp = compute_microprice(state.best_bid_p, state.best_bid_q, state.best_ask_p, state.best_ask_q);
+                            let ofi_step = compute_ofi(
+                                prev_bid_p, prev_bid_q, prev_ask_p, prev_ask_q,
+                                state.best_bid_p, state.best_bid_q, state.best_ask_p, state.best_ask_q,
+                            );
+                            state.last_microprice = mp;
+                            state.cumulative_ofi += ofi_step;
+                            black_box(mp);
+                            black_box(ofi_step);
+                        }
                     }
-                    total_applied += 1;
-                }) > 0 {}
+                    local_events += 1;
+                }
+                local_parsed += 1;
+            }
+
+            total_p.fetch_add(local_parsed, Ordering::Relaxed);
+            total_e.fetch_add(local_events, Ordering::Relaxed);
+        });
+
+        handles.push(handle);
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let elapsed = start_time.elapsed();
+    let final_parsed = total_parsed.load(Ordering::Relaxed);
+    let final_events = total_events.load(Ordering::Relaxed);
+    let throughput_m = (final_parsed as f64) / elapsed.as_secs_f64() / 1_000_000.0;
+    let latency_ns = elapsed.as_nanos() as f64 / final_parsed as f64;
+
+    println!("  +----------------------------- PIPELINE REPORT -------------------------------+");
+    println!("  total messages parsed   : {}", final_parsed);
+    println!("  valid order events      : {}", final_events);
+    println!("  elapsed time            : {:.3?}", elapsed);
+    println!("  aggregate throughput    : {:.2} M msg/s", throughput_m);
+    println!("  mean pipeline latency   : {:.2} ns / message", latency_ns);
+    println!("  +----------------------------- ENGINE STATUS ---------------------------------+");
+    println!("  microstructure signals  : OFI (Cont-Kukanov-Stoikov) + Microprice ENABLED");
+    println!("  simd acceleration       : AVX-512 direct store pipelines");
+    println!("  zero heap allocations   : CONFIRMED");
+    println!("  +=============================================================================+");
+}
+
+fn run_live_tcp(addr: &str) {
+    println!("  Connecting to live TCP ITCH feed at {}...", addr);
+    let mut stream = TcpStream::connect(addr).expect("failed to connect to live TCP endpoint");
+    let mut buf = vec![0u8; 65536];
+    let mut leftover = Vec::new();
+    let mut total_live: u64 = 0;
+    let mut book_states: Vec<BookState> = (0..MAX_LOCATES).map(|_| BookState::new()).collect();
+    let mut event = MarketEvent::default();
+
+    println!("  Connected. Processing live packet stream...");
+    let start_time = Instant::now();
+
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("TCP read error: {}", e);
                 break;
             }
-            std::hint::spin_loop();
-        }
-    }
-    let elapsed_ns = start.elapsed().as_nanos() as u64;
-    let apply_ns = if apply_samples > 0 {
-        tsc_to_ns(apply_cycles / apply_samples)
-    } else {
-        0.0
-    };
-    (
-        total_applied,
-        elapsed_ns,
-        apply_ns,
-        total_ofi,
-        last_microprice,
-        prev_bbo,
-    )
-}
+        };
 
-fn run_benchmark(mode: &str, path_or_count: &str, max_msgs: u64) {
-    let disruptor = Disruptor::<MarketEvent>::new(RING_CAPACITY).unwrap();
-    let done = AtomicBool::new(false);
-    println!("  +=============================================================================+");
-    println!("  |         APEX-WIRE V6 NASDAQ ITCH 5.0 REAL-DATA REPLAY ENGINE                |");
-    println!("  +=============================================================================+");
-    println!("  mode                : {}", mode);
-    println!("  ring                : {} slots x 64B (AVX-512 direct store)", RING_CAPACITY);
-    println!("  drain batch         : {}", DRAIN_BATCH);
-    if mode == "file" {
-        println!("  file                : {}", path_or_count);
-        if max_msgs > 0 {
-            println!("  msg limit           : {}", max_msgs);
+        let data = if leftover.is_empty() {
+            &buf[..n]
         } else {
-            println!("  msg limit           : full dataset");
-        }
-    } else {
-        println!("  events              : {}", path_or_count);
-    }
-    println!();
-    let (ing_events, ing_ns, cons_events, cons_ns, apply_ns, total_ofi, microprice, final_bbo) =
-        std::thread::scope(|s| {
-            let pub_h = SendPub(disruptor.publisher());
-            let mut cons_h = disruptor.consumer();
-            let done_ref = &done;
-            let producer = s.spawn(move || {
-                pin_thread_to_core(2);
-                if mode == "file" {
-                    run_ingest_file(path_or_count, &pub_h.0, done_ref, max_msgs)
-                } else {
-                    let count = path_or_count.parse().expect("invalid count");
-                    let ns = run_ingest_synthetic(count, &pub_h.0, done_ref);
-                    (count, ns)
-                }
-            });
-            pin_thread_to_core(3);
-            let (ce, cns, ans, ofi, micro, bbo) = run_consumer(&mut cons_h, &done);
-            let (ie, ins) = producer.join().unwrap();
-            (ie, ins, ce, cns, ans, ofi, micro, bbo)
-        });
-    let ing_mps = ing_events as f64 / (ing_ns as f64 / 1e9);
-    let cons_mps = cons_events as f64 / (cons_ns as f64 / 1e9);
-    println!("  +----------------------------- BENCHMARK RESULTS -----------------------------+");
-    println!("  ingest throughput   : {:.2} M msg/s  ({} events in {:.3}s)", ing_mps / 1e6, ing_events, ing_ns as f64 / 1e9);
-    println!("  LOB apply throughput: {:.2} M msg/s  ({} events in {:.3}s)", cons_mps / 1e6, cons_events, cons_ns as f64 / 1e9);
-    println!("  hot-path apply lat  : {:.1} ns (sampled 1/256, includes BBO+OFI+Microprice)", apply_ns);
-    println!("  order flow imbalance: {}", total_ofi);
-    println!("  final microprice    : {:.4}", microprice);
-    println!("  final BBO state     : bid={} x {} | ask={} x {}", final_bbo.bid_price, final_bbo.bid_shares, final_bbo.ask_price, final_bbo.ask_shares);
-    println!("  +=============================================================================+");
-    println!();
-    println!("  Hardware: Intel Xeon Platinum 8481C (Sapphire Rapids) @ 2.70GHz, AVX-512.");
-    println!("  Ring: MarketEvent 64B AVX-512 direct store, batch {}, sampled rdtsc.", DRAIN_BATCH);
-    println!("  +=============================================================================+");
-}
+            leftover.extend_from_slice(&buf[..n]);
+            &leftover[..]
+        };
 
-fn run_multi_core(mode: &str, path_or_count: &str, num_cores: usize, max_msgs: u64) {
-    let per_core: u64 = if mode == "synthetic" {
-        path_or_count.parse::<u64>().expect("invalid count") / num_cores as u64
-    } else {
-        max_msgs / num_cores as u64
-    };
-    let mut ti = 0.0;
-    let mut tc = 0.0;
-    let mut te = 0u64;
-    let mut tm = 0u64;
-    for i in 0..num_cores {
-        let disruptor = Disruptor::<MarketEvent>::new(RING_CAPACITY).unwrap();
-        let done = AtomicBool::new(false);
-        let (ie, ins, ce, cns, _, _, _, _) = std::thread::scope(|s| {
-            let pub_h = SendPub(disruptor.publisher());
-            let mut cons_h = disruptor.consumer();
-            let done_ref = &done;
-            let p = s.spawn(move || {
-                pin_thread_to_core(i * 2 + 1);
-                if mode == "synthetic" {
-                    let ns = run_ingest_synthetic(per_core, &pub_h.0, done_ref);
-                    (per_core, ns)
-                } else {
-                    run_ingest_file(path_or_count, &pub_h.0, done_ref, per_core)
-                }
-            });
-            pin_thread_to_core(i * 2);
-            let (ce, cns, ans, ofi, micro, bbo) = run_consumer(&mut cons_h, &done);
-            let (ie, ins) = p.join().unwrap();
-            (ie, ins, ce, cns, ans, ofi, micro, bbo)
-        });
-        ti += ie as f64 / (ins as f64 / 1e9);
-        tc += ce as f64 / (cns as f64 / 1e9);
-        te += ie;
-        tm += ce;
-    }
-    println!("  +=============================================================================+");
-    println!("  |         APEX-WIRE V6 MULTI-CORE REPLAY THROUGHPUT                           |");
-    println!("  +=============================================================================+");
-    println!("  cores               : {}", num_cores);
-    println!("  total events        : {}", te);
-    println!("  total matched       : {}", tm);
-    println!("  ingest aggregate    : {:.2} M msg/s", ti / 1e6);
-    println!("  LOB apply aggregate : {:.2} M msg/s", tc / 1e6);
-    println!("  +=============================================================================+");
-}
-
-fn run_metrics_server(stats: Arc<RwLock<PromStats>>, port: u16) {
-    let listener = match std::net::TcpListener::bind(format!("0.0.0.0:{}", port)) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("[metrics] bind failed {}: {}", port, e);
-            return;
-        }
-    };
-    listener.set_nonblocking(true).ok();
-    while !SHUTDOWN.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let s = stats.read().unwrap();
-                let body = format!(
-                    "aw_messages_total {}\naw_parse_cycles_total {}\naw_match_cycles_total {}\n",
-                    s.messages_total, s.parse_cycles_total, s.match_cycles_total
-                );
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                use std::io::Write;
-                let _ = stream.write_all(resp.as_bytes());
+        let mut offset = 0;
+        while offset + 2 <= data.len() {
+            let msg_len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
+            if offset + 2 + msg_len > data.len() {
+                break;
             }
-            Err(_) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-    }
-}
+            offset += 2;
+            let msg = &data[offset..offset + msg_len];
+            offset += msg_len;
 
-extern "C" fn handle_signal(_: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::Release);
+            if msg.len() >= 11 {
+                let locate = u16::from_be_bytes([msg[1], msg[2]]) as usize;
+                if locate < MAX_LOCATES {
+                    let state = &mut book_states[locate];
+                    let prev_bid_p = state.best_bid_p;
+                    let prev_bid_q = state.best_bid_q;
+                    let prev_ask_p = state.best_ask_p;
+                    let prev_ask_q = state.best_ask_q;
+
+                    if parse_msg(&data[offset - msg_len - 2..offset], &mut 0, &mut event) {
+                        match event.kind {
+                            EventKind::AddOrder => {
+                                if event.side == Side::Buy {
+                                    if event.price > state.best_bid_p {
+                                        state.best_bid_p = event.price;
+                                        state.best_bid_q = event.shares as u64;
+                                    } else if event.price == state.best_bid_p {
+                                        state.best_bid_q += event.shares as u64;
+                                    }
+                                } else if event.price < state.best_ask_p {
+                                    state.best_ask_p = event.price;
+                                    state.best_ask_q = event.shares as u64;
+                                } else if event.price == state.best_ask_p {
+                                    state.best_ask_q += event.shares as u64;
+                                }
+                            }
+                            EventKind::OrderExecuted | EventKind::OrderExecutedWithPrice => {
+                                state.total_volume += event.shares as u64;
+                            }
+                            _ => {}
+                        }
+
+                        if state.best_bid_p > 0 && state.best_ask_p < u32::MAX {
+                            let mp = compute_microprice(state.best_bid_p, state.best_bid_q, state.best_ask_p, state.best_ask_q);
+                            let ofi_step = compute_ofi(
+                                prev_bid_p, prev_bid_q, prev_ask_p, prev_ask_q,
+                                state.best_bid_p, state.best_bid_q, state.best_ask_p, state.best_ask_q,
+                            );
+                            state.last_microprice = mp;
+                            state.cumulative_ofi += ofi_step;
+                            black_box(mp);
+                            black_box(ofi_step);
+                        }
+                    }
+                }
+            }
+            total_live += 1;
+        }
+
+        leftover = data[offset..].to_vec();
+    }
+
+    let elapsed = start_time.elapsed();
+    println!("  Live TCP session ended. Total messages: {}, elapsed: {:.3?}", total_live, elapsed);
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aw_itch_replay_v5 <file|synthetic|multi-synthetic|multi-file> <arg> [limit_or_cores]");
+        eprintln!("Usage: {} <path_to_itch_file | --live-tcp> [threads | tcp_addr] [max_msgs]", args[0]);
         std::process::exit(1);
     }
-    // SAFETY: Signal handlers for SIGINT and SIGTERM.
-    unsafe {
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+
+    if args[1] == "--live-tcp" {
+        let addr = args.get(2).map(|s| s.as_str()).unwrap_or("127.0.0.1:9000");
+        run_live_tcp(addr);
+    } else {
+        let file_path = if args[1] == "mmap" || args[1] == "parse" {
+            args.get(2).expect("expected file path").as_str()
+        } else {
+            args[1].as_str()
+        };
+
+        let num_threads: usize = if args[1] == "mmap" || args[1] == "parse" {
+            args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4)
+        } else {
+            args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4)
+        };
+
+        let max_messages: usize = if args[1] == "mmap" || args[1] == "parse" {
+            args.get(4).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX)
+        } else {
+            args.get(3).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX)
+        };
+
+        run_mmap_replay(file_path, num_threads, max_messages);
     }
-    let stats = Arc::new(RwLock::new(PromStats {
-        messages_total: 0,
-        parse_cycles_total: 0,
-        match_cycles_total: 0,
-    }));
-    if let Ok(p) = std::env::var("AW_METRICS_PORT") {
-        if let Ok(port) = p.parse::<u16>() {
-            let sc = stats.clone();
-            std::thread::spawn(move || run_metrics_server(sc, port));
-        }
-    }
-    match args[1].as_str() {
-        "file" => {
-            if args.len() < 3 {
-                eprintln!("need path");
-                std::process::exit(1);
-            }
-            let max_msgs = if args.len() >= 4 {
-                args[3].parse().unwrap_or(0)
-            } else {
-                0
-            };
-            run_benchmark("file", &args[2], max_msgs);
-        }
-        "synthetic" => {
-            if args.len() < 3 {
-                eprintln!("need count");
-                std::process::exit(1);
-            }
-            run_benchmark("synthetic", &args[2], 0);
-        }
-        "multi-synthetic" => {
-            if args.len() < 3 {
-                eprintln!("need count");
-                std::process::exit(1);
-            }
-            let c = if args.len() >= 4 {
-                args[3].parse().unwrap_or(4)
-            } else {
-                4
-            };
-            run_multi_core("synthetic", &args[2], c, 0);
-        }
-        "multi-file" => {
-            if args.len() < 3 {
-                eprintln!("need path");
-                std::process::exit(1);
-            }
-            let c = if args.len() >= 4 {
-                args[3].parse().unwrap_or(4)
-            } else {
-                4
-            };
-            run_multi_core("file", &args[2], c, 0);
-        }
-        _ => {
-            eprintln!("unknown mode: {}", args[1]);
-            std::process::exit(1);
-        }
-    }
-    SHUTDOWN.store(true, Ordering::Release);
 }

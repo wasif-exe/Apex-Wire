@@ -1,20 +1,23 @@
 [package]
 name = "aw-bench"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+autobins = false
 
 [dependencies]
-aw-core = { path = "../aw-core" }
-aw-exchange = { path = "../aw-exchange" }
-aw-matching = { path = "../aw-matching" }
-aw-sor = { path = "../aw-sor" }
-aw-pmc = { path = "../aw-pmc" }
-aw-xdp = { path = "../aw-xdp" }
-aw-simd = { path = "../aw-simd" }
-aw-pcap = { path = "../aw-pcap" }
-aw-store = { path = "../aw-store" }
-aw-mcast = { path = "../aw-mcast" }
-aw-sim = { path = "../aw-sim" }
-aw-disruptor = { path = "../aw-disruptor" }
+aw-core = { workspace = true }
+aw-disruptor = { workspace = true }
+aw-exchange = { workspace = true }
+memmap2 = { workspace = true }
 libc = { workspace = true }
-anyhow = { workspace = true }
+crossbeam-channel = { workspace = true }
+
+[[bin]]
+name = "aw_itch_replay_v5"
+path = "src/bin/aw_itch_replay_v5.rs"
+
+[[bin]]
+name = "aw_lob_validator"
+path = "src/bin/aw_lob_validator.rs"

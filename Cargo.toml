@@ -1,52 +1,38 @@
 [workspace]
-resolver = "2"
 members = [
-    "aw-pacer",
-    "aw-store",
-    "aw-simd",
     "aw-core",
-    "aw-tap",
-    "aw-sim",
-    "aw-echo",
-    "aw-xdp",
-    "aw-uring",
-    "aw-quic",
-    "aw-runtime",
     "aw-disruptor",
     "aw-exchange",
-    "aw-dma",
-    "aw-risk",
-    "aw-ptp",
-    "aw-mcast",
-    "aw-vfio",
-    "aw-onload",
-    "aw-sor",
-    "aw-ptp-servo",
-    "aw-matching",
-    "aw-alloc",
-    "aw-mpmc",
-    "aw-pipeline",
-    "aw-pmc",
-    "aw-gen",
-    "aw-markv-bridge",
-    "aw-bench",
-    "aw-pcap",
     "aw-net",
-    "aw-fix-gateway",
+    "aw-pcap",
+    "aw-bench",
 ]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["wasif-exe <syedwasifzidane@gmail.com>"]
+license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-libc = "0.2"
-bitflags = "2.6"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-bytes = "1.7"
-smallvec = "1.13"
-thiserror = "1.0"
+aw-core = { path = "aw-core" }
+aw-disruptor = { path = "aw-disruptor" }
+aw-exchange = { path = "aw-exchange" }
+aw-net = { path = "aw-net" }
+aw-pcap = { path = "aw-pcap" }
+
 anyhow = "1.0"
-io-uring = "0.6"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-ring = "0.17"
+bitflags = "2.4"
+byteorder = "1.5"
+bytes = "1.7"
+crossbeam-channel = "0.5"
+libc = "0.2"
+memmap2 = "0.9"
+parking_lot = "0.12"
+rand = "0.8"
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["full"] }
 
 [profile.release]
 opt-level = 3
@@ -54,4 +40,11 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 overflow-checks = false
-strip = true
+debug = false
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+overflow-checks = false
+debug = false
