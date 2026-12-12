@@ -8,11 +8,9 @@ autobins = false
 
 [dependencies]
 aw-core = { workspace = true }
-aw-disruptor = { workspace = true }
 aw-exchange = { workspace = true }
 memmap2 = { workspace = true }
 libc = { workspace = true }
-crossbeam-channel = { workspace = true }
 
 [[bin]]
 name = "aw_itch_replay_v5"

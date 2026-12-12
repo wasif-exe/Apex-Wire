@@ -16,6 +16,7 @@ pub fn compute_microprice(bid_price: u32, bid_qty: u64, ask_price: u32, ask_qty:
     ((bid_price as f64 * ask_qty as f64) + (ask_price as f64 * bid_qty as f64)) / (total_qty as f64)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn compute_ofi(
     prev_bid_p: u32,

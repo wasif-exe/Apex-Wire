@@ -1,0 +1,37 @@
+[package]
+name = "dem-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+aw-core = { workspace = true }
+aw-exchange = { workspace = true }
+aw-net = { path = "../aw-net" }
+aw-disruptor = { path = "../aw-disruptor" }
+libc = { workspace = true }
+memmap2 = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+
+[[bin]]
+name = "dem_engine"
+path = "src/bin/dem_engine.rs"
+
+[[bin]]
+name = "dem_pipeline"
+path = "src/bin/dem_pipeline.rs"
+
+[[bin]]
+name = "dem_backtest"
+path = "src/bin/dem_backtest.rs"
+
+[[bin]]
+name = "dem_bench"
+path = "src/bin/dem_bench.rs"
+
+[[bin]]
+name = "dem_live"
+path = "src/bin/dem_live.rs"

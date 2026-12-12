@@ -1,3 +1,4 @@
+#![allow(clippy::unnecessary_map_or, clippy::field_reassign_with_default, clippy::unwrap_or_default)]
 pub mod paper;
 use std::collections::BinaryHeap;
 use std::cmp::Reverse;

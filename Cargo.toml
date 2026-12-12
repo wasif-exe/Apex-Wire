@@ -5,7 +5,9 @@ members = [
     "aw-exchange",
     "aw-net",
     "aw-pcap",
+    "aw-sim",
     "aw-bench",
+    "dem-core",
 ]
 resolver = "2"
 
@@ -17,22 +19,12 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 aw-core = { path = "aw-core" }
-aw-disruptor = { path = "aw-disruptor" }
 aw-exchange = { path = "aw-exchange" }
-aw-net = { path = "aw-net" }
-aw-pcap = { path = "aw-pcap" }
-
 anyhow = "1.0"
 bitflags = "2.4"
-byteorder = "1.5"
-bytes = "1.7"
-crossbeam-channel = "0.5"
 libc = "0.2"
 memmap2 = "0.9"
-parking_lot = "0.12"
 rand = "0.8"
-thiserror = "1.0"
-tokio = { version = "1.40", features = ["full"] }
 
 [profile.release]
 opt-level = 3

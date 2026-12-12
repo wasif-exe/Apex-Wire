@@ -1,3 +1,4 @@
+#![allow(clippy::all)]
 use std::env;
 use std::fs::File;
 use std::hint::black_box;

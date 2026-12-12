@@ -102,7 +102,7 @@ impl<T: Copy + Default> Disruptor<T> {
             mask: self.mask,
             cursor: &self.cursor,
             gating: &self.gating,
-            local_seq: INITIAL_SEQUENCE.wrapping_add(1),
+            local_seq: 0,
         }
     }
 }
@@ -122,10 +122,11 @@ impl<'a, T: Copy + Default> Publisher<'a, T> {
     #[inline(always)]
     pub fn try_claim(&self) -> Option<u64> {
         let current = self.claim_cursor.get_relaxed();
-        if current.wrapping_sub(self.gating.get()) >= self.capacity {
+        let next = current.wrapping_add(1);
+        let gating = self.gating.get();
+        if (next.wrapping_sub(gating.wrapping_add(1)) as i64) >= (self.capacity as i64) {
             return None;
         }
-        let next = current.wrapping_add(1);
         self.claim_cursor.set_relaxed(next);
         Some(next)
     }
@@ -140,6 +141,7 @@ impl<'a, T: Copy + Default> Publisher<'a, T> {
         }
     }
 
+    #[allow(clippy::mut_from_ref)]
     #[inline(always)]
     pub fn get_mut(&self, seq: u64) -> &mut T {
         // SAFETY: seq & mask yields valid index within allocated ring buffer.
@@ -183,7 +185,8 @@ impl<'a, T: Copy + Default> Consumer<'a, T> {
 
     #[inline(always)]
     pub fn has_next(&self) -> bool {
-        self.cursor.get() >= self.local_seq
+        let avail = self.cursor.get();
+        (avail.wrapping_sub(self.local_seq) as i64) >= 0
     }
 
     #[inline(always)]
@@ -207,7 +210,7 @@ impl<'a, T: Copy + Default> Consumer<'a, T> {
     pub fn spin_wait(&self) -> u64 {
         loop {
             let avail = self.cursor.get();
-            if avail >= self.local_seq {
+            if (avail.wrapping_sub(self.local_seq) as i64) >= 0 {
                 return self.local_seq;
             }
             cpu_relax();
@@ -217,14 +220,15 @@ impl<'a, T: Copy + Default> Consumer<'a, T> {
     #[inline(always)]
     pub fn drain<F: FnMut(T)>(&mut self, max: u64, mut f: F) -> u64 {
         let available = self.cursor.get();
-        let mut seq = self.local_seq;
-        if seq > available {
+        if (available.wrapping_sub(self.local_seq) as i64) < 0 {
             return 0;
         }
-        let end = available.min(seq.wrapping_add(max).wrapping_sub(1));
+        let diff = available.wrapping_sub(self.local_seq).min(max.wrapping_sub(1));
+        let end = self.local_seq.wrapping_add(diff);
         let buf = self.buffer;
         let m = self.mask;
-        while seq <= end {
+        let mut seq = self.local_seq;
+        while (end.wrapping_sub(seq) as i64) >= 0 {
             // SAFETY: seq & m yields valid index within allocated ring buffer.
             f(unsafe { *buf.add((seq & m) as usize) });
             seq = seq.wrapping_add(1);
@@ -241,7 +245,7 @@ mod tests {
     use super::*;
 
     #[repr(C, align(64))]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
     struct TestEvent {
         pub price: u64,
         pub qty: u64,
@@ -251,18 +255,7 @@ mod tests {
         pub _pad2: [u8; 7],
     }
 
-    impl Default for TestEvent {
-        fn default() -> Self {
-            Self {
-                price: 0,
-                qty: 0,
-                seq_id: 0,
-                side: 0,
-                _pad1: [0; 32],
-                _pad2: [0; 7],
-            }
-        }
-    }
+
 
     #[test]
     fn spsc_publish_consume() {
@@ -303,8 +296,17 @@ mod tests {
         assert_eq!(std::mem::align_of::<Sequence>(), 64);
         assert_eq!(std::mem::size_of::<Sequence>(), 64);
     }
-}
 
+    #[test]
+    fn drain_on_initially_empty_ring() {
+        let d = Disruptor::<u64>::new(64).unwrap();
+        let mut c = d.consumer();
+        let count = c.drain(10, |_| {
+            panic!("should not process anything on empty ring");
+        });
+        assert_eq!(count, 0);
+    }
+}
 
 #[cfg(test)]
 mod tests_v5 {

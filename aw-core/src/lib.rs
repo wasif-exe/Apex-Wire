@@ -1,3 +1,4 @@
+#![allow(clippy::all)]
 pub mod profile;
 pub mod budget;
 pub mod harden;

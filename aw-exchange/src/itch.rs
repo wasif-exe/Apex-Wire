@@ -310,6 +310,7 @@ pub fn parse_itch_message_scalar(buf: &[u8], event: &mut MarketEvent) -> bool {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[allow(clippy::missing_safety_doc)]
 pub unsafe fn parse_itch_add_order_avx2(buf: &[u8], event: &mut MarketEvent) -> bool {
     if buf.len() < 36 {
         return false;
@@ -339,6 +340,7 @@ pub unsafe fn parse_itch_add_order_avx2(buf: &[u8], event: &mut MarketEvent) -> 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512dq", enable = "avx512vl")]
+#[allow(clippy::missing_safety_doc)]
 pub unsafe fn parse_itch_add_order_avx512(buf: &[u8], event: &mut MarketEvent) -> bool {
     if buf.len() < 36 {
         return false;

@@ -28,6 +28,7 @@ pub const FLAG_CANCELLED: u32 = 1 << 1;
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
+#[allow(clippy::missing_safety_doc)]
 pub unsafe fn batch_cancel_by_user_avx2(slots: &mut PackedOrderSlots, target_user_id: u32) -> u8 {
     let target = _mm256_set1_epi32(target_user_id as i32);
     let users = _mm256_load_si256(slots.user_ids.as_ptr() as *const __m256i);
@@ -40,6 +41,7 @@ pub unsafe fn batch_cancel_by_user_avx2(slots: &mut PackedOrderSlots, target_use
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
+#[allow(clippy::missing_safety_doc)]
 pub unsafe fn batch_cancel_by_price_below_avx2(slots: &mut PackedOrderSlots, min_price: u32) -> u8 {
     let min = _mm256_set1_epi32(min_price as i32);
     let prices = _mm256_load_si256(slots.prices.as_ptr() as *const __m256i);

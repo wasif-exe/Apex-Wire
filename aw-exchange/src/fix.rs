@@ -27,9 +27,9 @@ impl<'a> Default for FixMessage<'a> {
 impl<'a> FixMessage<'a> {
     #[inline(always)]
     pub fn get_tag(&self, tag: u32) -> Option<&'a [u8]> {
-        for i in 0..self.count {
-            if self.fields[i].tag == tag {
-                return Some(self.fields[i].val);
+        for field in self.fields.iter().take(self.count) {
+            if field.tag == tag {
+                return Some(field.val);
             }
         }
         None
@@ -52,7 +52,7 @@ pub fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
     }
     let mut acc = 0u64;
     for &b in bytes {
-        if b < b'0' || b > b'9' {
+        if !b.is_ascii_digit() {
             return None;
         }
         acc = acc.wrapping_mul(10).wrapping_add((b - b'0') as u64);
@@ -104,6 +104,7 @@ pub fn parse_fix_scalar<'a>(buf: &'a [u8], out: &mut FixMessage<'a>) -> bool {
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[allow(clippy::missing_safety_doc, clippy::needless_range_loop)]
 pub unsafe fn find_soh_avx2(buf: &[u8], offset: usize) -> Option<usize> {
     let rem = buf.len().saturating_sub(offset);
     if rem < 32 {
