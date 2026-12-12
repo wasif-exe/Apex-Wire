@@ -37,7 +37,7 @@ The platform provides end-to-end execution: direct binary ingestion of NASDAQ IT
 ### Benchmark 2: Full-Day NASDAQ Tape Queue Simulation & PnL Engine
 *282,229,684 ITCH 5.0 messages replayed in 32.36s with FIFO queue matching and 5.00 µs exchange transit latency*
 
-![DEM Full-Day Tape Queue Simulation & PnL Engine](benchmarks/aw-dem-2.png)
+![DEM Full-Day Tape Queue Simulation & PnL Engine](benchmarks/aw-dem2.png)
 
 </div>
 
