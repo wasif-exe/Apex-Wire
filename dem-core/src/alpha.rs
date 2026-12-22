@@ -1,7 +1,6 @@
 use crate::types::{DemConfig, LocateState, SignalAction, SignalDecision};
 use aw_exchange::microstructure::{compute_microprice, compute_ofi};
 use aw_exchange::order::Side;
-
 #[inline(always)]
 pub fn evaluate_alpha(
     state: &mut LocateState,
@@ -11,7 +10,6 @@ pub fn evaluate_alpha(
     if state.best_bid_p == 0 || state.best_ask_p == u32::MAX || state.best_bid_p >= state.best_ask_p {
         return SignalDecision::default();
     }
-
     let ofi_step = compute_ofi(
         state.prev_bid_p,
         state.prev_bid_q,
@@ -24,7 +22,6 @@ pub fn evaluate_alpha(
     );
     state.ofi_delta = ofi_step;
     state.cumulative_ofi = state.cumulative_ofi.saturating_add(ofi_step);
-
     let mp = compute_microprice(
         state.best_bid_p,
         state.best_bid_q,
@@ -35,21 +32,17 @@ pub fn evaluate_alpha(
     state.prev_microprice = prev_mp;
     state.last_microprice = mp;
     let mp_delta = mp - prev_mp;
-
-    let mid = (state.best_bid_p as f64 + state.best_ask_p as f64) * 0.5;
-    let collar_delta = mid * (cfg.max_collar_bps as f64 / 10000.0);
-    let min_allowed_price = (mid - collar_delta).max(1.0) as u32;
-    let max_allowed_price = (mid + collar_delta) as u32;
-
+    let mid_p = ((state.best_bid_p as u64) + (state.best_ask_p as u64)) >> 1;
+    let collar_delta = (mid_p * (cfg.max_collar_bps as u64)) / 10000;
+    let min_allowed_price = mid_p.saturating_sub(collar_delta).max(1) as u32;
+    let max_allowed_price = mid_p.saturating_add(collar_delta).min(u32::MAX as u64) as u32;
     let inv_adj = (state.position as f64 * cfg.inventory_dampening_factor) as i64;
     let buy_ofi_trigger = cfg.ofi_threshold.saturating_add(inv_adj);
     let sell_ofi_trigger = (-cfg.ofi_threshold).saturating_add(inv_adj);
-
     let mut decision = SignalDecision::default();
     decision.locate = locate;
     decision.ofi = ofi_step;
     decision.microprice = mp;
-
     if state.active_bid_token != 0 && (state.active_bid_price != state.best_bid_p || ofi_step < 0) {
         decision.action = SignalAction::CancelBid;
         decision.side = Side::Buy;
@@ -61,7 +54,6 @@ pub fn evaluate_alpha(
         state.active_bid_shares = 0;
         return decision;
     }
-
     if state.active_ask_token != 0 && (state.active_ask_price != state.best_ask_p || ofi_step > 0) {
         decision.action = SignalAction::CancelAsk;
         decision.side = Side::Sell;
@@ -73,17 +65,14 @@ pub fn evaluate_alpha(
         state.active_ask_shares = 0;
         return decision;
     }
-
     let is_buy = ofi_step >= buy_ofi_trigger
         && mp_delta >= cfg.microprice_delta_threshold
         && state.position < cfg.max_position
         && state.active_bid_token == 0;
-
     let is_sell = ofi_step <= sell_ofi_trigger
         && mp_delta <= -cfg.microprice_delta_threshold
         && state.position > -cfg.max_position
         && state.active_ask_token == 0;
-
     if is_buy {
         let order_price = state.best_bid_p;
         if order_price >= min_allowed_price && order_price <= max_allowed_price {
@@ -95,7 +84,6 @@ pub fn evaluate_alpha(
                 state.active_bid_token = token;
                 state.active_bid_price = order_price;
                 state.active_bid_shares = shares;
-
                 decision.action = SignalAction::EnterBuy;
                 decision.side = Side::Buy;
                 decision.order_token = token;
@@ -106,7 +94,6 @@ pub fn evaluate_alpha(
             }
         }
     }
-
     if is_sell {
         let order_price = state.best_ask_p;
         if order_price >= min_allowed_price && order_price <= max_allowed_price {
@@ -118,7 +105,6 @@ pub fn evaluate_alpha(
                 state.active_ask_token = token;
                 state.active_ask_price = order_price;
                 state.active_ask_shares = shares;
-
                 decision.action = SignalAction::EnterSell;
                 decision.side = Side::Sell;
                 decision.order_token = token;
@@ -129,14 +115,11 @@ pub fn evaluate_alpha(
             }
         }
     }
-
     decision
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_alpha_evaluation_buy() {
         let mut state = LocateState::default();
@@ -150,25 +133,21 @@ mod tests {
             max_collar_bps: 500,
             ..Default::default()
         };
-
         state.prev_bid_p = 10000;
         state.prev_bid_q = 100;
         state.prev_ask_p = 10020;
         state.prev_ask_q = 100;
         state.last_microprice = 10010.0;
-
         state.best_bid_p = 10010;
         state.best_bid_q = 500;
         state.best_ask_p = 10020;
         state.best_ask_q = 100;
-
         let d = evaluate_alpha(&mut state, &cfg, 1);
         assert_eq!(d.action, SignalAction::EnterBuy);
         assert_eq!(d.price, 10010);
         assert_eq!(d.shares, 100);
         assert_eq!(d.side, Side::Buy);
     }
-
     #[test]
     fn test_alpha_evaluation_sell() {
         let mut state = LocateState::default();
@@ -182,18 +161,15 @@ mod tests {
             max_collar_bps: 500,
             ..Default::default()
         };
-
         state.prev_bid_p = 10000;
         state.prev_bid_q = 100;
         state.prev_ask_p = 10020;
         state.prev_ask_q = 100;
         state.last_microprice = 10010.0;
-
         state.best_bid_p = 10000;
         state.best_bid_q = 100;
         state.best_ask_p = 10010;
         state.best_ask_q = 500;
-
         let d = evaluate_alpha(&mut state, &cfg, 1);
         assert_eq!(d.action, SignalAction::EnterSell);
         assert_eq!(d.price, 10010);

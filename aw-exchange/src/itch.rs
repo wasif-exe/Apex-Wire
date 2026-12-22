@@ -140,126 +140,15 @@ pub fn parse_timestamp_48(ts: &[u8; 6]) -> u64 {
 
 #[cold]
 #[inline(never)]
-fn parse_non_add(buf: &[u8], event: &mut MarketEvent) -> bool {
-    if buf.is_empty() {
-        return false;
-    }
+fn parse_system_or_halt(buf: &[u8], event: &mut MarketEvent) -> bool {
+    let len = buf.len();
     let ptr = buf.as_ptr();
     match buf[0] {
-        b'E' => {
-            if buf.len() < 31 {
-                return false;
-            }
-            // SAFETY: buf.len() >= 31, all pointer reads within bounds.
-            unsafe {
-                event.kind = EventKind::OrderExecuted;
-                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
-                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
-                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
-                event.shares = u32::from_be((ptr.add(19) as *const u32).read_unaligned());
-                event.match_number = u64::from_be((ptr.add(23) as *const u64).read_unaligned());
-            }
-            true
-        }
-        b'C' => {
-            if buf.len() < 36 {
-                return false;
-            }
-            // SAFETY: buf.len() >= 36, all pointer reads within bounds.
-            unsafe {
-                event.kind = EventKind::OrderExecutedWithPrice;
-                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
-                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
-                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
-                event.shares = u32::from_be((ptr.add(19) as *const u32).read_unaligned());
-                event.match_number = u64::from_be((ptr.add(23) as *const u64).read_unaligned());
-                event.price = u32::from_be((ptr.add(32) as *const u32).read_unaligned());
-            }
-            true
-        }
-        b'X' => {
-            if buf.len() < 23 {
-                return false;
-            }
-            // SAFETY: buf.len() >= 23, all pointer reads within bounds.
-            unsafe {
-                event.kind = EventKind::OrderCancel;
-                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
-                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
-                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
-                event.shares = u32::from_be((ptr.add(19) as *const u32).read_unaligned());
-            }
-            true
-        }
-        b'D' => {
-            if buf.len() < 19 {
-                return false;
-            }
-            // SAFETY: buf.len() >= 19, all pointer reads within bounds.
-            unsafe {
-                event.kind = EventKind::OrderDelete;
-                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
-                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
-                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
-            }
-            true
-        }
-        b'U' => {
-            if buf.len() < 35 {
-                return false;
-            }
-            // SAFETY: buf.len() >= 35, all pointer reads within bounds.
-            unsafe {
-                event.kind = EventKind::OrderReplace;
-                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
-                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
-                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
-                event.new_order_id = u64::from_be((ptr.add(19) as *const u64).read_unaligned());
-                event.shares = u32::from_be((ptr.add(27) as *const u32).read_unaligned());
-                event.price = u32::from_be((ptr.add(31) as *const u32).read_unaligned());
-            }
-            true
-        }
-        b'P' => {
-            if buf.len() < 44 {
-                return false;
-            }
-            // SAFETY: buf.len() >= 44, all pointer reads within bounds.
-            unsafe {
-                event.kind = EventKind::Trade;
-                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
-                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
-                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
-                event.side = if *ptr.add(19) == b'B' { Side::Buy } else { Side::Sell };
-                event.shares = u32::from_be((ptr.add(20) as *const u32).read_unaligned());
-                event.symbol = (ptr.add(24) as *const [u8; 8]).read_unaligned();
-                event.price = u32::from_be((ptr.add(32) as *const u32).read_unaligned());
-                event.match_number = u64::from_be((ptr.add(36) as *const u64).read_unaligned());
-            }
-            true
-        }
-        b'F' => {
-            if buf.len() < 40 {
-                return false;
-            }
-            // SAFETY: buf.len() >= 40, all pointer reads within bounds.
-            unsafe {
-                event.kind = EventKind::AddOrderMpid;
-                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
-                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
-                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
-                event.side = if *ptr.add(19) == b'B' { Side::Buy } else { Side::Sell };
-                event.shares = u32::from_be((ptr.add(20) as *const u32).read_unaligned());
-                event.symbol = (ptr.add(24) as *const [u8; 8]).read_unaligned();
-                event.price = u32::from_be((ptr.add(32) as *const u32).read_unaligned());
-            }
-            true
-        }
         b'S' => {
-            if buf.len() < 12 {
+            if len < 12 {
                 return false;
             }
-            // SAFETY: buf.len() >= 12, all pointer reads within bounds.
+            // SAFETY: len >= 12, all reads within slice bounds.
             unsafe {
                 event.kind = EventKind::SystemEvent;
                 event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
@@ -269,10 +158,10 @@ fn parse_non_add(buf: &[u8], event: &mut MarketEvent) -> bool {
             true
         }
         b'H' => {
-            if buf.len() < 25 {
+            if len < 25 {
                 return false;
             }
-            // SAFETY: buf.len() >= 25, all pointer reads within bounds.
+            // SAFETY: len >= 25, all reads within slice bounds.
             unsafe {
                 event.kind = EventKind::TradingAction;
                 event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
@@ -288,11 +177,18 @@ fn parse_non_add(buf: &[u8], event: &mut MarketEvent) -> bool {
 
 #[inline(always)]
 pub fn parse_itch_message_scalar(buf: &[u8], event: &mut MarketEvent) -> bool {
-    if buf.len() >= 36 {
-        let ptr = buf.as_ptr();
-        // SAFETY: buf.len() >= 36, all pointer reads within bounds.
-        if unsafe { *ptr } == b'A' {
-            unsafe {
+    let len = buf.len();
+    if len < 12 {
+        return false;
+    }
+    let ptr = buf.as_ptr();
+    // SAFETY: Message type specific length validated prior to any memory dereference.
+    unsafe {
+        match *ptr {
+            b'A' => {
+                if len < 36 {
+                    return false;
+                }
                 event.kind = EventKind::AddOrder;
                 event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
                 event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
@@ -301,16 +197,103 @@ pub fn parse_itch_message_scalar(buf: &[u8], event: &mut MarketEvent) -> bool {
                 event.shares = u32::from_be((ptr.add(20) as *const u32).read_unaligned());
                 event.symbol = (ptr.add(24) as *const [u8; 8]).read_unaligned();
                 event.price = u32::from_be((ptr.add(32) as *const u32).read_unaligned());
+                true
             }
-            return true;
+            b'D' => {
+                if len < 19 {
+                    return false;
+                }
+                event.kind = EventKind::OrderDelete;
+                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
+                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
+                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
+                true
+            }
+            b'E' => {
+                if len < 31 {
+                    return false;
+                }
+                event.kind = EventKind::OrderExecuted;
+                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
+                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
+                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
+                event.shares = u32::from_be((ptr.add(19) as *const u32).read_unaligned());
+                event.match_number = u64::from_be((ptr.add(23) as *const u64).read_unaligned());
+                true
+            }
+            b'U' => {
+                if len < 35 {
+                    return false;
+                }
+                event.kind = EventKind::OrderReplace;
+                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
+                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
+                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
+                event.new_order_id = u64::from_be((ptr.add(19) as *const u64).read_unaligned());
+                event.shares = u32::from_be((ptr.add(27) as *const u32).read_unaligned());
+                event.price = u32::from_be((ptr.add(31) as *const u32).read_unaligned());
+                true
+            }
+            b'X' => {
+                if len < 23 {
+                    return false;
+                }
+                event.kind = EventKind::OrderCancel;
+                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
+                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
+                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
+                event.shares = u32::from_be((ptr.add(19) as *const u32).read_unaligned());
+                true
+            }
+            b'C' => {
+                if len < 36 {
+                    return false;
+                }
+                event.kind = EventKind::OrderExecutedWithPrice;
+                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
+                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
+                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
+                event.shares = u32::from_be((ptr.add(19) as *const u32).read_unaligned());
+                event.match_number = u64::from_be((ptr.add(23) as *const u64).read_unaligned());
+                event.price = u32::from_be((ptr.add(32) as *const u32).read_unaligned());
+                true
+            }
+            b'F' => {
+                if len < 40 {
+                    return false;
+                }
+                event.kind = EventKind::AddOrderMpid;
+                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
+                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
+                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
+                event.side = if *ptr.add(19) == b'B' { Side::Buy } else { Side::Sell };
+                event.shares = u32::from_be((ptr.add(20) as *const u32).read_unaligned());
+                event.symbol = (ptr.add(24) as *const [u8; 8]).read_unaligned();
+                event.price = u32::from_be((ptr.add(32) as *const u32).read_unaligned());
+                true
+            }
+            b'P' => {
+                if len < 44 {
+                    return false;
+                }
+                event.kind = EventKind::Trade;
+                event.stock_locate = u16::from_be((ptr.add(1) as *const u16).read_unaligned());
+                event.timestamp_ns = u64::from_be((ptr.add(3) as *const u64).read_unaligned()) & 0x0000_FFFF_FFFF_FFFF;
+                event.order_id = u64::from_be((ptr.add(11) as *const u64).read_unaligned());
+                event.side = if *ptr.add(19) == b'B' { Side::Buy } else { Side::Sell };
+                event.shares = u32::from_be((ptr.add(20) as *const u32).read_unaligned());
+                event.symbol = (ptr.add(24) as *const [u8; 8]).read_unaligned();
+                event.price = u32::from_be((ptr.add(32) as *const u32).read_unaligned());
+                event.match_number = u64::from_be((ptr.add(36) as *const u64).read_unaligned());
+                true
+            }
+            _ => parse_system_or_halt(buf, event),
         }
     }
-    parse_non_add(buf, event)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::missing_safety_doc)]
 pub unsafe fn parse_itch_add_order_avx2(buf: &[u8], event: &mut MarketEvent) -> bool {
     if buf.len() < 36 {
         return false;
@@ -340,7 +323,6 @@ pub unsafe fn parse_itch_add_order_avx2(buf: &[u8], event: &mut MarketEvent) -> 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512dq", enable = "avx512vl")]
-#[allow(clippy::missing_safety_doc)]
 pub unsafe fn parse_itch_add_order_avx512(buf: &[u8], event: &mut MarketEvent) -> bool {
     if buf.len() < 36 {
         return false;

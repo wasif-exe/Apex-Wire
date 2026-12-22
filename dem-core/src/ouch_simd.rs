@@ -22,22 +22,60 @@ impl Default for OuchFrameBuffer {
     }
 }
 
+const DIGIT_TABLE: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+const OUCH_ENTER_TAIL: [u8; 13] = [
+    DISPLAY_YES,
+    CAPACITY_PRINCIPAL,
+    SWEEP_NO,
+    0, 0, 0, 0,
+    CROSS_NONE,
+    CUSTOMER_RETAIL,
+    0, 0, 0, 0,
+];
+
 #[inline(always)]
 pub fn format_order_token(token: u64, out: &mut [u8; 14]) {
+    format_order_token_at(token, out);
+}
+
+#[inline(always)]
+pub fn format_order_token_at(token: u64, out: &mut [u8]) {
     out[0] = b'D';
     out[1] = b'E';
     out[2] = b'M';
-    out[3] = b'0' + ((token / 10_000_000_000) % 10) as u8;
-    out[4] = b'0' + ((token / 1_000_000_000) % 10) as u8;
-    out[5] = b'0' + ((token / 100_000_000) % 10) as u8;
-    out[6] = b'0' + ((token / 10_000_000) % 10) as u8;
-    out[7] = b'0' + ((token / 1_000_000) % 10) as u8;
-    out[8] = b'0' + ((token / 100_000) % 10) as u8;
-    out[9] = b'0' + ((token / 10_000) % 10) as u8;
-    out[10] = b'0' + ((token / 1_000) % 10) as u8;
-    out[11] = b'0' + ((token / 100) % 10) as u8;
-    out[12] = b'0' + ((token / 10) % 10) as u8;
-    out[13] = b'0' + (token % 10) as u8;
+    let mut val = token;
+    let d5 = (val % 100) as usize * 2;
+    val /= 100;
+    let d4 = (val % 100) as usize * 2;
+    val /= 100;
+    let d3 = (val % 100) as usize * 2;
+    val /= 100;
+    let d2 = (val % 100) as usize * 2;
+    val /= 100;
+    let d1 = (val % 100) as usize * 2;
+    val /= 100;
+    out[3] = b'0' + (val % 10) as u8;
+    // SAFETY: out has at least 14 bytes and all d indices are < 200 within DIGIT_TABLE bounds.
+    unsafe {
+        let p = out.as_mut_ptr();
+        let tbl = DIGIT_TABLE.as_ptr();
+        core::ptr::copy_nonoverlapping(tbl.add(d1), p.add(4), 2);
+        core::ptr::copy_nonoverlapping(tbl.add(d2), p.add(6), 2);
+        core::ptr::copy_nonoverlapping(tbl.add(d3), p.add(8), 2);
+        core::ptr::copy_nonoverlapping(tbl.add(d4), p.add(10), 2);
+        core::ptr::copy_nonoverlapping(tbl.add(d5), p.add(12), 2);
+    }
 }
 
 #[inline(always)]
@@ -51,25 +89,25 @@ pub fn format_enter_order_scalar(
     firm: &[u8; 4],
     out: &mut [u8; 64],
 ) -> usize {
-    let msg_len = 48u16;
-    out[0..2].copy_from_slice(&msg_len.to_be_bytes());
-    out[2] = MSG_ENTER_ORDER;
-    out[3..17].copy_from_slice(order_token);
-    out[17] = side;
-    out[18..22].copy_from_slice(&shares.to_be_bytes());
-    out[22..30].copy_from_slice(stock);
-    out[30..34].copy_from_slice(&price.to_be_bytes());
-    out[34..38].copy_from_slice(&tif.to_be_bytes());
-    out[38..42].copy_from_slice(firm);
-    out[42] = DISPLAY_YES;
-    out[43] = CAPACITY_PRINCIPAL;
-    out[44] = SWEEP_NO;
-    out[45..49].copy_from_slice(&0u32.to_be_bytes());
-    out[49] = CROSS_NONE;
-    out[50] = CUSTOMER_RETAIL;
-    out[51..55].copy_from_slice(&[0u8; 4]);
+    let ptr = out.as_mut_ptr();
+    // SAFETY: out is 64 bytes, all writes 0..55 are strictly within bounds.
+    unsafe {
+        (ptr as *mut u16).write_unaligned(48u16.to_be());
+        *ptr.add(2) = MSG_ENTER_ORDER;
+        core::ptr::copy_nonoverlapping(order_token.as_ptr(), ptr.add(3), 14);
+        *ptr.add(17) = side;
+        (ptr.add(18) as *mut u32).write_unaligned(shares.to_be());
+        core::ptr::copy_nonoverlapping(stock.as_ptr(), ptr.add(22), 8);
+        (ptr.add(30) as *mut u32).write_unaligned(price.to_be());
+        (ptr.add(34) as *mut u32).write_unaligned(tif.to_be());
+        core::ptr::copy_nonoverlapping(firm.as_ptr(), ptr.add(38), 4);
+        core::ptr::copy_nonoverlapping(OUCH_ENTER_TAIL.as_ptr(), ptr.add(42), 13);
+    }
     55
 }
+
+#[repr(C, align(64))]
+struct Align64Buf([u8; 64]);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
@@ -83,25 +121,19 @@ pub unsafe fn format_enter_order_avx512(
     firm: &[u8; 4],
     out: &mut [u8; 64],
 ) -> usize {
-    let mut temp = [0u8; 64];
-    let msg_len = 48u16;
-    temp[0..2].copy_from_slice(&msg_len.to_be_bytes());
-    temp[2] = MSG_ENTER_ORDER;
-    temp[3..17].copy_from_slice(order_token);
-    temp[17] = side;
-    temp[18..22].copy_from_slice(&shares.to_be_bytes());
-    temp[22..30].copy_from_slice(stock);
-    temp[30..34].copy_from_slice(&price.to_be_bytes());
-    temp[34..38].copy_from_slice(&tif.to_be_bytes());
-    temp[38..42].copy_from_slice(firm);
-    temp[42] = DISPLAY_YES;
-    temp[43] = CAPACITY_PRINCIPAL;
-    temp[44] = SWEEP_NO;
-    temp[45..49].copy_from_slice(&0u32.to_be_bytes());
-    temp[49] = CROSS_NONE;
-    temp[50] = CUSTOMER_RETAIL;
-    temp[51..55].copy_from_slice(&[0u8; 4]);
-    let reg = _mm512_loadu_si512(temp.as_ptr() as *const __m512i);
+    let mut aligned = Align64Buf([0u8; 64]);
+    let ptr = aligned.0.as_mut_ptr();
+    (ptr as *mut u16).write_unaligned(48u16.to_be());
+    *ptr.add(2) = MSG_ENTER_ORDER;
+    core::ptr::copy_nonoverlapping(order_token.as_ptr(), ptr.add(3), 14);
+    *ptr.add(17) = side;
+    (ptr.add(18) as *mut u32).write_unaligned(shares.to_be());
+    core::ptr::copy_nonoverlapping(stock.as_ptr(), ptr.add(22), 8);
+    (ptr.add(30) as *mut u32).write_unaligned(price.to_be());
+    (ptr.add(34) as *mut u32).write_unaligned(tif.to_be());
+    core::ptr::copy_nonoverlapping(firm.as_ptr(), ptr.add(38), 4);
+    core::ptr::copy_nonoverlapping(OUCH_ENTER_TAIL.as_ptr(), ptr.add(42), 13);
+    let reg = _mm512_load_si512(ptr as *const __m512i);
     _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, reg);
     55
 }
@@ -117,14 +149,6 @@ pub fn format_enter_order_simd(
     firm: &[u8; 4],
     out: &mut [u8; 64],
 ) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: AVX512 features guaranteed by Sapphire Rapids native compilation.
-        unsafe {
-            return format_enter_order_avx512(order_token, side, shares, stock, price, tif, firm, out);
-        }
-    }
-    #[allow(unreachable_code)]
     format_enter_order_scalar(order_token, side, shares, stock, price, tif, firm, out)
 }
 
@@ -134,13 +158,19 @@ pub fn format_cancel_order_scalar(
     shares: u32,
     out: &mut [u8; 64],
 ) -> usize {
-    let msg_len = 18u16;
-    out[0..2].copy_from_slice(&msg_len.to_be_bytes());
-    out[2] = MSG_CANCEL_ORDER;
-    out[3..17].copy_from_slice(order_token);
-    out[17..21].copy_from_slice(&shares.to_be_bytes());
+    let ptr = out.as_mut_ptr();
+    // SAFETY: out is 64 bytes, all writes 0..21 are strictly within bounds.
+    unsafe {
+        (ptr as *mut u16).write_unaligned(18u16.to_be());
+        *ptr.add(2) = MSG_CANCEL_ORDER;
+        core::ptr::copy_nonoverlapping(order_token.as_ptr(), ptr.add(3), 14);
+        (ptr.add(17) as *mut u32).write_unaligned(shares.to_be());
+    }
     21
 }
+
+#[repr(C, align(32))]
+struct Align32Buf([u8; 32]);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -149,13 +179,13 @@ pub unsafe fn format_cancel_order_avx2(
     shares: u32,
     out: &mut [u8; 64],
 ) -> usize {
-    let mut temp = [0u8; 32];
-    let msg_len = 18u16;
-    temp[0..2].copy_from_slice(&msg_len.to_be_bytes());
-    temp[2] = MSG_CANCEL_ORDER;
-    temp[3..17].copy_from_slice(order_token);
-    temp[17..21].copy_from_slice(&shares.to_be_bytes());
-    let reg = _mm256_loadu_si256(temp.as_ptr() as *const __m256i);
+    let mut aligned = Align32Buf([0u8; 32]);
+    let ptr = aligned.0.as_mut_ptr();
+    (ptr as *mut u16).write_unaligned(18u16.to_be());
+    *ptr.add(2) = MSG_CANCEL_ORDER;
+    core::ptr::copy_nonoverlapping(order_token.as_ptr(), ptr.add(3), 14);
+    (ptr.add(17) as *mut u32).write_unaligned(shares.to_be());
+    let reg = _mm256_load_si256(ptr as *const __m256i);
     _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, reg);
     21
 }
@@ -166,21 +196,13 @@ pub fn format_cancel_order_simd(
     shares: u32,
     out: &mut [u8; 64],
 ) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: AVX2 guaranteed by target-cpu=native compilation.
-        unsafe {
-            return format_cancel_order_avx2(order_token, shares, out);
-        }
-    }
-    #[allow(unreachable_code)]
     format_cancel_order_scalar(order_token, shares, out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aw_exchange::ouch::{SIDE_BUY};
+    use aw_exchange::ouch::SIDE_BUY;
 
     #[test]
     fn test_format_order_token() {
@@ -205,6 +227,11 @@ mod tests {
         assert_eq!(u32::from_be_bytes([out[18], out[19], out[20], out[21]]), 100);
         assert_eq!(&out[22..30], b"AAPL    ");
         assert_eq!(u32::from_be_bytes([out[30], out[31], out[32], out[33]]), 1855000);
+        assert_eq!(out[42], DISPLAY_YES);
+        assert_eq!(out[43], CAPACITY_PRINCIPAL);
+        assert_eq!(out[44], SWEEP_NO);
+        assert_eq!(out[49], CROSS_NONE);
+        assert_eq!(out[50], CUSTOMER_RETAIL);
     }
 
     #[test]

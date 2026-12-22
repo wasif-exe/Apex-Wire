@@ -9,7 +9,6 @@ use aw_exchange::itch::parse_itch_message;
 use aw_exchange::lob::LimitOrderBook;
 use aw_exchange::order::{EventKind, MarketEvent, Side};
 use aw_exchange::ouch::{SIDE_BUY, SIDE_SELL};
-
 pub struct DemEngine {
     pub config: DemConfig,
     pub locate_states: Vec<LocateState>,
@@ -23,7 +22,6 @@ pub struct DemEngine {
     pub total_orders: u64,
     pub total_cancels: u64,
 }
-
 impl DemEngine {
     pub fn new(config: DemConfig) -> Self {
         let mut locate_states = Vec::with_capacity(MAX_LOCATES);
@@ -56,7 +54,6 @@ impl DemEngine {
             total_cancels: 0,
         }
     }
-
     #[inline(always)]
     pub fn process_itch_raw(&mut self, buf: &[u8], event: &mut MarketEvent) -> Option<T2TTelemetry> {
         self.total_itch_msgs += 1;
@@ -66,13 +63,11 @@ impl DemEngine {
         }
         self.process_market_event_timed(event, cycle_start)
     }
-
     #[inline(always)]
     pub fn process_market_event(&mut self, event: &MarketEvent) -> Option<T2TTelemetry> {
         let cycle_start = rdtsc();
         self.process_market_event_timed(event, cycle_start)
     }
-
     #[inline(always)]
     pub fn process_market_event_timed(
         &mut self,
@@ -93,14 +88,21 @@ impl DemEngine {
             | EventKind::OrderReplace => {}
             _ => return None,
         }
-        if self.lobs[locate].is_none() {
-            self.lobs[locate] = Some(LimitOrderBook::new(event.symbol));
-            self.locate_states[locate].symbol = event.symbol;
+        // SAFETY: locate < MAX_LOCATES verified above.
+        let lob_slot = unsafe { self.lobs.get_unchecked_mut(locate) };
+        if lob_slot.is_none() {
+            *lob_slot = Some(LimitOrderBook::new(event.symbol));
+            // SAFETY: locate < MAX_LOCATES.
+            unsafe {
+                self.locate_states.get_unchecked_mut(locate).symbol = event.symbol;
+            }
         }
-        let lob = self.lobs[locate].as_mut().unwrap();
+        // SAFETY: lob_slot is guaranteed Some here.
+        let lob = unsafe { lob_slot.as_mut().unwrap_unchecked() };
         lob.apply_event(event);
         let bbo = lob.bbo();
-        let state = &mut self.locate_states[locate];
+        // SAFETY: locate < MAX_LOCATES.
+        let state = unsafe { self.locate_states.get_unchecked_mut(locate) };
         state.prev_bid_p = state.best_bid_p;
         state.prev_bid_q = state.best_bid_q;
         state.prev_ask_p = state.best_ask_p;
@@ -117,7 +119,8 @@ impl DemEngine {
         let mut token_buf = [0u8; 14];
         format_order_token(decision.order_token, &mut token_buf);
         let egress_idx = self.egress_head & EGRESS_RING_MASK;
-        let frame_slot = &mut self.egress_ring[egress_idx];
+        // SAFETY: egress_idx < EGRESS_RING_CAPACITY due to mask.
+        let frame_slot = unsafe { self.egress_ring.get_unchecked_mut(egress_idx) };
         match decision.action {
             SignalAction::EnterBuy => {
                 let len = format_enter_order_simd(
@@ -176,18 +179,21 @@ impl DemEngine {
             _pad: [0; 18],
         };
         let telem_idx = self.telemetry_head & EGRESS_RING_MASK;
-        self.telemetry_ring[telem_idx] = telem;
+        // SAFETY: telem_idx < EGRESS_RING_CAPACITY due to mask.
+        unsafe {
+            *self.telemetry_ring.get_unchecked_mut(telem_idx) = telem;
+        }
         self.telemetry_head = self.telemetry_head.wrapping_add(1);
         Some(telem)
     }
-
     #[inline(always)]
     pub fn on_order_fill(&mut self, locate: u16, side: Side, shares: u32) {
         let loc = locate as usize;
         if loc >= MAX_LOCATES {
             return;
         }
-        let state = &mut self.locate_states[loc];
+        // SAFETY: loc < MAX_LOCATES.
+        let state = unsafe { self.locate_states.get_unchecked_mut(loc) };
         match side {
             Side::Buy => {
                 state.position = state.position.saturating_add(shares as i32);
@@ -212,11 +218,9 @@ impl DemEngine {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_engine_initialization() {
         let cfg = DemConfig::default();
@@ -228,7 +232,6 @@ mod tests {
         assert_eq!(engine.egress_head, 0);
         assert_eq!(engine.telemetry_head, 0);
     }
-
     #[test]
     fn test_engine_process_signal_and_egress() {
         let cfg = DemConfig {
