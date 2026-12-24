@@ -9,6 +9,7 @@ use aw_exchange::itch::parse_itch_message;
 use aw_exchange::lob::LimitOrderBook;
 use aw_exchange::order::{EventKind, MarketEvent, Side};
 use aw_exchange::ouch::{SIDE_BUY, SIDE_SELL};
+
 pub struct DemEngine {
     pub config: DemConfig,
     pub locate_states: Vec<LocateState>,
@@ -22,6 +23,7 @@ pub struct DemEngine {
     pub total_orders: u64,
     pub total_cancels: u64,
 }
+
 impl DemEngine {
     pub fn new(config: DemConfig) -> Self {
         let mut locate_states = Vec::with_capacity(MAX_LOCATES);
@@ -54,6 +56,7 @@ impl DemEngine {
             total_cancels: 0,
         }
     }
+
     #[inline(always)]
     pub fn process_itch_raw(&mut self, buf: &[u8], event: &mut MarketEvent) -> Option<T2TTelemetry> {
         self.total_itch_msgs += 1;
@@ -63,11 +66,13 @@ impl DemEngine {
         }
         self.process_market_event_timed(event, cycle_start)
     }
+
     #[inline(always)]
     pub fn process_market_event(&mut self, event: &MarketEvent) -> Option<T2TTelemetry> {
         let cycle_start = rdtsc();
         self.process_market_event_timed(event, cycle_start)
     }
+
     #[inline(always)]
     pub fn process_market_event_timed(
         &mut self,
@@ -111,11 +116,13 @@ impl DemEngine {
         state.best_bid_q = bbo.bid_shares;
         state.best_ask_p = bbo.ask_price;
         state.best_ask_q = bbo.ask_shares;
+
         let decision = evaluate_alpha(state, &self.config, locate as u16);
         if decision.action == SignalAction::None {
             return None;
         }
         self.total_signals += 1;
+
         let mut token_buf = [0u8; 14];
         format_order_token(decision.order_token, &mut token_buf);
         let egress_idx = self.egress_head & EGRESS_RING_MASK;
@@ -164,6 +171,7 @@ impl DemEngine {
             }
             SignalAction::None => return None,
         }
+
         let cycle_end = rdtsc();
         let latency_cycles = cycle_end.saturating_sub(cycle_start);
         let telem = T2TTelemetry {
@@ -186,6 +194,7 @@ impl DemEngine {
         self.telemetry_head = self.telemetry_head.wrapping_add(1);
         Some(telem)
     }
+
     #[inline(always)]
     pub fn on_order_fill(&mut self, locate: u16, side: Side, shares: u32) {
         let loc = locate as usize;
@@ -218,9 +227,11 @@ impl DemEngine {
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn test_engine_initialization() {
         let cfg = DemConfig::default();
@@ -232,6 +243,7 @@ mod tests {
         assert_eq!(engine.egress_head, 0);
         assert_eq!(engine.telemetry_head, 0);
     }
+
     #[test]
     fn test_engine_process_signal_and_egress() {
         let cfg = DemConfig {
@@ -258,6 +270,7 @@ mod tests {
         };
         let res1 = engine.process_market_event(&ev1);
         assert!(res1.is_none());
+
         let ev2 = MarketEvent {
             kind: EventKind::AddOrder,
             stock_locate: 1,
@@ -271,6 +284,7 @@ mod tests {
         };
         let res2 = engine.process_market_event(&ev2);
         assert!(res2.is_none());
+
         let ev3 = MarketEvent {
             kind: EventKind::AddOrder,
             stock_locate: 1,

@@ -51,9 +51,6 @@ pub fn format_order_token(token: u64, out: &mut [u8; 14]) {
 
 #[inline(always)]
 pub fn format_order_token_at(token: u64, out: &mut [u8]) {
-    out[0] = b'D';
-    out[1] = b'E';
-    out[2] = b'M';
     let mut val = token;
     let d5 = (val % 100) as usize * 2;
     val /= 100;
@@ -65,16 +62,17 @@ pub fn format_order_token_at(token: u64, out: &mut [u8]) {
     val /= 100;
     let d1 = (val % 100) as usize * 2;
     val /= 100;
-    out[3] = b'0' + (val % 10) as u8;
+    let digit0 = b'0' + (val % 10) as u8;
     // SAFETY: out has at least 14 bytes and all d indices are < 200 within DIGIT_TABLE bounds.
     unsafe {
         let p = out.as_mut_ptr();
         let tbl = DIGIT_TABLE.as_ptr();
-        core::ptr::copy_nonoverlapping(tbl.add(d1), p.add(4), 2);
-        core::ptr::copy_nonoverlapping(tbl.add(d2), p.add(6), 2);
-        core::ptr::copy_nonoverlapping(tbl.add(d3), p.add(8), 2);
-        core::ptr::copy_nonoverlapping(tbl.add(d4), p.add(10), 2);
-        core::ptr::copy_nonoverlapping(tbl.add(d5), p.add(12), 2);
+        (p as *mut u32).write_unaligned(u32::from_ne_bytes([b'D', b'E', b'M', digit0]));
+        (p.add(4) as *mut u16).write_unaligned((tbl.add(d1) as *const u16).read_unaligned());
+        (p.add(6) as *mut u16).write_unaligned((tbl.add(d2) as *const u16).read_unaligned());
+        (p.add(8) as *mut u16).write_unaligned((tbl.add(d3) as *const u16).read_unaligned());
+        (p.add(10) as *mut u16).write_unaligned((tbl.add(d4) as *const u16).read_unaligned());
+        (p.add(12) as *mut u16).write_unaligned((tbl.add(d5) as *const u16).read_unaligned());
     }
 }
 
