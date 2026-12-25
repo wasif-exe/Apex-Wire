@@ -248,4 +248,3 @@ cargo clippy --workspace --all-targets -- -D warnings
 * **Timebase Measurement**: Invariant TSC running at fixed 2.700 GHz via direct `rdtsc` instruction pairs.
 * **Memory Management**: Zero-TLB 2MB HugePages allocated via `mmap(MAP_HUGETLB | MAP_ANONYMOUS)`.
 * **Kernel Configuration**: Pinned thread affinity (`pthread_setaffinity_np`), `SO_BUSY_POLL` socket drivers, CPU governor set to `performance`.
-```
